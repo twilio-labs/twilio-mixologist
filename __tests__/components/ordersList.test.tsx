@@ -262,3 +262,129 @@ describe("OrdersList cancel flow", () => {
     );
   });
 });
+
+describe("OrdersList ready, remind and complete", () => {
+  const ok = async () => ({ contentSid: "HX", contentVariables: "{}" });
+  const boom = async () => {
+    throw new Error("twilio 400");
+  };
+  const queued = orders[0]; // #1, queued
+  const ready = orders[1]; // #2, ready
+
+  function setup(o: { order: any; updateOrder?: any; updateEvent?: any; send?: any; event?: Partial<Event> }) {
+    const updateOrder = o.updateOrder ?? vi.fn().mockResolvedValue(undefined);
+    const updateEvent = o.updateEvent ?? vi.fn().mockResolvedValue(undefined);
+    actions.getPinnedSender.mockResolvedValue("+1000");
+    actions.getOrderReadyMessage.mockImplementation(ok);
+    actions.getOrderReadyReminderMessage.mockImplementation(ok);
+    actions.sendMessage.mockImplementation(o.send ?? (async () => undefined));
+    render(
+      <OrdersList
+        ordersList={[o.order]}
+        event={{ slug: "e", ...o.event } as Event}
+        updateEvent={updateEvent}
+        updateOrder={updateOrder}
+      />,
+    );
+    return { updateOrder, updateEvent };
+  }
+  const banner = () => screen.queryByRole("alert");
+
+  // --- Ready for pickup
+  test("ready: saves first, then notifies, then confirms", async () => {
+    const { updateOrder } = setup({ order: queued });
+    fireEvent.click(screen.getByRole("button", { name: "Ready for pickup" }));
+    await waitFor(() => expect(toast).toHaveBeenCalled());
+    expect(updateOrder).toHaveBeenCalledWith(1, { status: "ready" });
+    expect(actions.sendMessage).toHaveBeenCalledTimes(1);
+    expect(toast).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Order Ready", description: "Customer has been notified." }),
+    );
+  });
+
+  test("ready: a failed save sends nothing and says so", async () => {
+    setup({ order: queued, updateOrder: vi.fn().mockRejectedValue(new Error("sync down")) });
+    fireEvent.click(screen.getByRole("button", { name: "Ready for pickup" }));
+    await waitFor(() => expect(toast).toHaveBeenCalled());
+    expect(actions.sendMessage).not.toHaveBeenCalled();
+    expect(toast).toHaveBeenCalledWith(
+      expect.objectContaining({ variant: "destructive", title: "Couldn't mark order #1 ready" }),
+    );
+  });
+
+  test("ready: a failed message shows the banner with Retry but no Undo, and no success toast", async () => {
+    setup({ order: queued, send: boom });
+    fireEvent.click(screen.getByRole("button", { name: "Ready for pickup" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toMatch(/Order #1 is ready, but the message to the customer didn.t go out/);
+    expect(screen.getByRole("button", { name: "Retry message" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Undo cancel" })).toBeNull();
+    expect(toast).not.toHaveBeenCalled();
+  });
+
+  test("ready: Retry message resends the ready message and clears the banner", async () => {
+    setup({ order: queued, send: boom });
+    fireEvent.click(screen.getByRole("button", { name: "Ready for pickup" }));
+    await screen.findByRole("alert");
+    actions.sendMessage.mockImplementation(async () => undefined);
+    fireEvent.click(screen.getByRole("button", { name: "Retry message" }));
+    await waitFor(() => expect(banner()).toBeNull());
+    expect(actions.getOrderReadyMessage).toHaveBeenCalledTimes(2);
+    expect(actions.getOrderCancelledMessage).not.toHaveBeenCalled();
+  });
+
+  // --- Remind
+  test("remind: success sets reminded and confirms", async () => {
+    const { updateOrder } = setup({ order: ready });
+    fireEvent.click(screen.getByRole("button", { name: "Remind" }));
+    await waitFor(() => expect(toast).toHaveBeenCalled());
+    expect(updateOrder).toHaveBeenCalledWith(2, { reminded: true });
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Customer Reminded" }));
+  });
+
+  test("remind: a failed send isn't marked as reminded, so the button stays usable", async () => {
+    const { updateOrder } = setup({ order: ready, send: boom });
+    const button = screen.getByRole("button", { name: "Remind" });
+    fireEvent.click(button);
+    await waitFor(() => expect(toast).toHaveBeenCalled());
+    expect(updateOrder).not.toHaveBeenCalled();
+    expect(toast).toHaveBeenCalledWith(
+      expect.objectContaining({ variant: "destructive", title: "The reminder for order #2 didn't go out" }),
+    );
+    expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: "Customer Reminded" }));
+    await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
+  });
+
+  // --- Complete
+  test("complete: a failed save changes nothing and says so", async () => {
+    const { updateEvent } = setup({ order: ready, updateOrder: vi.fn().mockRejectedValue(new Error("sync down")) });
+    fireEvent.click(screen.getByRole("button", { name: "Complete" }));
+    await waitFor(() => expect(toast).toHaveBeenCalled());
+    expect(updateEvent).not.toHaveBeenCalled();
+    expect(toast).toHaveBeenCalledWith(
+      expect.objectContaining({ variant: "destructive", title: "Couldn't complete order #2" }),
+    );
+  });
+
+  test("complete: a failed follow-up message is reported, the order stays completed", async () => {
+    const { updateOrder } = setup({ order: ready, send: boom, event: { followUpMessage: "Thanks!" } });
+    fireEvent.click(screen.getByRole("button", { name: "Complete" }));
+    await waitFor(() => expect(toast).toHaveBeenCalled());
+    expect(updateOrder).toHaveBeenCalledWith(2, { status: "delivered" });
+    expect(toast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        variant: "destructive",
+        title: "Order #2 completed, but the follow-up message didn't go out",
+      }),
+    );
+    expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: "Order Served" }));
+  });
+
+  test("complete: no follow-up configured means no message and a success toast", async () => {
+    setup({ order: ready });
+    fireEvent.click(screen.getByRole("button", { name: "Complete" }));
+    await waitFor(() => expect(toast).toHaveBeenCalled());
+    expect(actions.sendMessage).not.toHaveBeenCalled();
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Order Served" }));
+  });
+});

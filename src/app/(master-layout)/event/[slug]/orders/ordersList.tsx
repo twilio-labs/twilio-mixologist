@@ -27,13 +27,12 @@ import { Check, BellRing, UserCheck, XCircle, TriangleAlert } from "lucide-react
 // always has an accessible name.
 const BUTTON_LABEL = "sr-only sm:not-sr-only text-sm font-medium whitespace-nowrap";
 
-// A cancelled order whose customer could not be told. Staff have no other way
-// to reach attendees, so this stays on screen until the message goes out or
-// the cancel is undone.
-type UnnotifiedCancel = {
-  data: any;
-  previousStatus: "queued" | "ready";
-};
+// An order whose status changed but whose customer could not be told. Staff
+// have no other way to reach attendees, so this stays on screen until the
+// message goes out (or, for a cancellation, the cancel is undone).
+type Unnotified =
+  | { kind: "cancelled"; data: any; previousStatus: "queued" | "ready" }
+  | { kind: "ready"; data: any };
 
 export default function OrdersList({
   ordersList,
@@ -52,7 +51,7 @@ export default function OrdersList({
     new Set(),
   );
 
-  const [unnotified, setUnnotified] = useState<Record<number, UnnotifiedCancel>>({});
+  const [unnotified, setUnnotified] = useState<Record<number, Unnotified>>({});
 
   function clearUnnotified(index: number) {
     setUnnotified((prev) => {
@@ -113,8 +112,10 @@ export default function OrdersList({
             >
               <TriangleAlert aria-hidden="true" className="h-5 w-5 text-red-600 flex-shrink-0" />
               <p className="flex-1 min-w-[12rem] text-sm text-red-800">
-                <span className="font-semibold">Order #{index} is cancelled,</span> but the
-                message to the customer didn&apos;t go out.
+                <span className="font-semibold">
+                  Order #{index} is {entry.kind === "cancelled" ? "cancelled" : "ready"},
+                </span>{" "}
+                but the message to the customer didn&apos;t go out.
               </p>
               <div className="flex gap-2">
                 <Button
@@ -124,14 +125,16 @@ export default function OrdersList({
                 >
                   Retry message
                 </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={busy}
-                  onClick={() => undoCancel(index, entry)}
-                >
-                  Undo cancel
-                </Button>
+                {entry.kind === "cancelled" && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() => undoCancel(index, entry)}
+                  >
+                    Undo cancel
+                  </Button>
+                )}
               </div>
             </div>
           );
@@ -194,6 +197,14 @@ export default function OrdersList({
     </>
   );
 
+  async function notifyReady(index: number, data: any) {
+    const [message, from] = await Promise.all([
+      getOrderReadyMessage(data.item, String(index), event.pickupLocation, event.language),
+      pinnedFrom(data.key),
+    ]);
+    await sendMessage(toAddress(data), "", message.contentSid, message.contentVariables, from);
+  }
+
   async function notifyCancelled(index: number, data: any) {
     const [message, from] = await Promise.all([
       getOrderCancelledMessage(data.item, String(index), event.language),
@@ -217,6 +228,8 @@ export default function OrdersList({
         });
         return;
       }
+      // Replaces a pending "ready" warning for this order, if there was one.
+      clearUnnotified(index);
 
       if (data?.manual) {
         toast({ title: `Order #${index} cancelled`, description: "Please inform the customer." });
@@ -231,7 +244,7 @@ export default function OrdersList({
         console.error("Cancellation message failed", e);
         setUnnotified((prev) => ({
           ...prev,
-          [index]: { data, previousStatus: data.status },
+          [index]: { kind: "cancelled", data, previousStatus: data.status },
         }));
       }
     } finally {
@@ -239,10 +252,12 @@ export default function OrdersList({
     }
   }
 
-  async function retryNotification(index: number, entry: UnnotifiedCancel) {
+  async function retryNotification(index: number, entry: Unnotified) {
     startProcessing(index, "notify");
     try {
-      await notifyCancelled(index, entry.data);
+      await (entry.kind === "cancelled"
+        ? notifyCancelled(index, entry.data)
+        : notifyReady(index, entry.data));
       clearUnnotified(index);
       toast({ title: `Order #${index}: customer notified` });
     } catch (e) {
@@ -250,14 +265,20 @@ export default function OrdersList({
       toast({
         variant: "destructive",
         title: "The message still didn't go out",
-        description: `Try again, or undo the cancel to put order #${index} back.`,
+        description:
+          entry.kind === "cancelled"
+            ? `Try again, or undo the cancel to put order #${index} back.`
+            : "Try again.",
       });
     } finally {
       stopProcessing(index, "notify");
     }
   }
 
-  async function undoCancel(index: number, entry: UnnotifiedCancel) {
+  async function undoCancel(
+    index: number,
+    entry: Extract<Unnotified, { kind: "cancelled" }>,
+  ) {
     startProcessing(index, "undo");
     try {
       await updateOrder(index, { status: entry.previousStatus });
@@ -277,6 +298,107 @@ export default function OrdersList({
       title: `Order #${index} restored`,
       description: entry.previousStatus === "ready" ? "Back to ready for pickup." : "Back in the queue.",
     });
+  }
+
+  async function markReady(index: number, data: any) {
+    startProcessing(index, "made");
+    try {
+      // 1. The order itself. If this fails nothing else happens.
+      try {
+        await updateOrder(index, { status: "ready" });
+      } catch (e) {
+        console.error("Marking order ready failed", e);
+        toast({
+          variant: "destructive",
+          title: `Couldn't mark order #${index} ready`,
+          description: "Nothing changed. Try again.",
+        });
+        return;
+      }
+
+      if (data?.manual) {
+        toast({ title: "Order Ready", description: "Inform the customer their order is ready." });
+        return;
+      }
+
+      // 2. Tell the customer.
+      try {
+        await notifyReady(index, data);
+        toast({ title: "Order Ready", description: "Customer has been notified." });
+      } catch (e) {
+        console.error("Ready message failed", e);
+        setUnnotified((prev) => ({ ...prev, [index]: { kind: "ready", data } }));
+      }
+    } finally {
+      stopProcessing(index, "made");
+    }
+  }
+
+  async function remind(index: number, data: any) {
+    startProcessing(index, "remind");
+    try {
+      const [message, from] = await Promise.all([
+        getOrderReadyReminderMessage(data.item, String(index), event.pickupLocation, event.language),
+        pinnedFrom(data.key),
+      ]);
+      await sendMessage(toAddress(data), "", message.contentSid, message.contentVariables, from);
+    } catch (e) {
+      // Not marked as reminded, so the button stays usable for another try.
+      console.error("Reminder failed", e);
+      toast({
+        variant: "destructive",
+        title: `The reminder for order #${index} didn't go out`,
+        description: "Try again.",
+      });
+      stopProcessing(index, "remind");
+      return;
+    }
+    try {
+      await updateOrder(index, { reminded: true });
+    } catch (e) {
+      console.error("Saving the reminded flag failed", e);
+    }
+    toast({ title: "Customer Reminded", description: "Reminder sent." });
+    stopProcessing(index, "remind");
+  }
+
+  async function complete(index: number, data: any) {
+    startProcessing(index, "served");
+    try {
+      // 1. The order itself. If this fails nothing else happens.
+      try {
+        await updateOrder(index, { status: "delivered" });
+      } catch (e) {
+        console.error("Completing order failed", e);
+        toast({
+          variant: "destructive",
+          title: `Couldn't complete order #${index}`,
+          description: "Nothing changed. Try again.",
+        });
+        return;
+      }
+      // A pending "ready" warning no longer matters once the order is picked up.
+      clearUnnotified(index);
+      await updateEvent({ deliveredCount: Number(event?.deliveredCount || 0) + 1 });
+
+      // 2. The optional follow-up message.
+      if (!data?.manual && event?.followUpMessage) {
+        try {
+          const from = await pinnedFrom(data.key);
+          await sendMessage(toAddress(data), event.followUpMessage, "", "", from);
+        } catch (e) {
+          console.error("Follow-up message failed", e);
+          toast({
+            variant: "destructive",
+            title: `Order #${index} completed, but the follow-up message didn't go out`,
+          });
+          return;
+        }
+      }
+      toast({ title: "Order Served", description: "Order marked as delivered." });
+    } finally {
+      stopProcessing(index, "served");
+    }
   }
 
   function timeAgo(date: Date | string | number): string {
@@ -365,22 +487,7 @@ export default function OrdersList({
                     (Date.now() - dateUpdated < 3 * 60 * 1000 && data?.reminded)
                   }
                   className="h-10 min-w-10 px-2.5 sm:px-3 gap-2 rounded-lg border border-amber-300 bg-amber-50 text-amber-600 hover:bg-amber-100 disabled:opacity-40 flex items-center justify-center transition-colors focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-amber-500 focus-visible:outline-none"
-                  onClick={async () => {
-                    startProcessing(index, "remind");
-                    try {
-                      const [message, from] = await Promise.all([
-                        getOrderReadyReminderMessage(
-                          data.item, index, event.pickupLocation, event.language,
-                        ),
-                        pinnedFrom(data.key),
-                      ]);
-                      sendMessage(toAddress(data), "", message.contentSid, message.contentVariables, from);
-                      updateOrder(index, { reminded: true });
-                      toast({ title: "Customer Reminded", description: "Reminder sent." });
-                    } finally {
-                      stopProcessing(index, "remind");
-                    }
-                  }}
+                  onClick={() => remind(index, data)}
                 >
                   <BellRing aria-hidden="true" className="h-4 w-4" />
                   <span className={BUTTON_LABEL}>Remind</span>
@@ -391,29 +498,7 @@ export default function OrdersList({
                   title="Mark ready for pickup and notify the customer"
                   disabled={isProcessing(index, "made")}
                   className="h-10 min-w-10 px-2.5 sm:px-3 gap-2 rounded-lg border border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 disabled:opacity-40 flex items-center justify-center transition-colors focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-emerald-500 focus-visible:outline-none"
-                  onClick={async () => {
-                    startProcessing(index, "made");
-                    try {
-                      updateOrder(index, { status: "ready" });
-                      if (!data?.manual) {
-                        const [message, from] = await Promise.all([
-                          getOrderReadyMessage(
-                            data.item, index, event.pickupLocation, event.language,
-                          ),
-                          pinnedFrom(data.key),
-                        ]);
-                        sendMessage(toAddress(data), "", message.contentSid, message.contentVariables, from);
-                      }
-                      toast({
-                        title: "Order Ready",
-                        description: data?.manual
-                          ? "Inform the customer their order is ready."
-                          : "Customer has been notified.",
-                      });
-                    } finally {
-                      stopProcessing(index, "made");
-                    }
-                  }}
+                  onClick={() => markReady(index, data)}
                 >
                   <Check aria-hidden="true" className="h-4 w-4" />
                   <span className={BUTTON_LABEL}>Ready for pickup</span>
@@ -424,20 +509,7 @@ export default function OrdersList({
                   title="Complete: the customer has their order"
                   disabled={isProcessing(index, "served")}
                   className="h-10 min-w-10 px-2.5 sm:px-3 gap-2 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-40 flex items-center justify-center transition-colors focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-emerald-600 focus-visible:outline-none"
-                  onClick={async () => {
-                    startProcessing(index, "served");
-                    try {
-                      updateOrder(index, { status: "delivered" });
-                      await updateEvent({ deliveredCount: Number(event?.deliveredCount || 0) + 1 });
-                      if (!data?.manual && event?.followUpMessage) {
-                        const from = await pinnedFrom(data.key);
-                        sendMessage(toAddress(data), event.followUpMessage, "", "", from);
-                      }
-                      toast({ title: "Order Served", description: "Order marked as delivered." });
-                    } finally {
-                      stopProcessing(index, "served");
-                    }
-                  }}
+                  onClick={() => complete(index, data)}
                 >
                   <UserCheck aria-hidden="true" className="h-4 w-4" />
                   <span className={BUTTON_LABEL}>Complete</span>
