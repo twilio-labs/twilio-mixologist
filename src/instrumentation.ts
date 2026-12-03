@@ -42,6 +42,10 @@ async function checkIfAllEnvVarsAreSet() {
 
   // Needed to verify X-Twilio-Signature on inbound messages. Without them the
   // app starts fine but rejects every real message from Twilio with a 403.
+  // PUBLIC_BASE_URL looks optional in checkSignature, which falls back to the
+  // URL as received. But the standalone server builds request.url from its
+  // bind address (http://0.0.0.0:<port>), never from Host or X-Forwarded-*,
+  // so that fallback can't match the URL Twilio signed.
   const webhookVars = ["TWILIO_AUTH_TOKEN", "PUBLIC_BASE_URL"];
   const missingWebhookVars = webhookVars.filter((v) => !process.env[v]);
   if (missingWebhookVars.length > 0) {
