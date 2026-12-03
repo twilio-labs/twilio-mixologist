@@ -379,7 +379,12 @@ export default function OrdersList({
       }
       // A pending "ready" warning no longer matters once the order is picked up.
       clearUnnotified(index);
-      await updateEvent({ deliveredCount: Number(event?.deliveredCount || 0) + 1 });
+      // The delivered count is a statistic only: a failure is logged, not shown.
+      try {
+        await updateEvent({ deliveredCount: Number(event?.deliveredCount || 0) + 1 });
+      } catch (e) {
+        console.error("Updating the delivered counter failed", e);
+      }
 
       // 2. The optional follow-up message.
       if (!data?.manual && event?.followUpMessage) {

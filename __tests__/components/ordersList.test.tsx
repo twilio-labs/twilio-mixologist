@@ -380,6 +380,15 @@ describe("OrdersList ready, remind and complete", () => {
     expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: "Order Served" }));
   });
 
+  test("complete: a failed counter update is only logged; the order is still served", async () => {
+    const { updateOrder } = setup({ order: ready, updateEvent: vi.fn().mockRejectedValue(new Error("status 500")) });
+    fireEvent.click(screen.getByRole("button", { name: "Complete" }));
+    await waitFor(() => expect(toast).toHaveBeenCalled());
+    expect(updateOrder).toHaveBeenCalledWith(2, { status: "delivered" });
+    expect(toast).toHaveBeenCalledTimes(1);
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Order Served" }));
+  });
+
   test("complete: no follow-up configured means no message and a success toast", async () => {
     setup({ order: ready });
     fireEvent.click(screen.getByRole("button", { name: "Complete" }));
