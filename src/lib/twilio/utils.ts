@@ -1,5 +1,3 @@
-"use server";
-
 import { validateRequest } from "twilio";
 import { TWILIO_AUTH_TOKEN, PUBLIC_BASE_URL } from "./client";
 
@@ -35,6 +33,9 @@ export async function checkSignature(
 }
 
 function signedUrlCandidates(url: string): string[] {
+  // The URL as received only matches where it is the public URL. The
+  // standalone server reports its bind address instead, which is why the
+  // startup check (src/instrumentation.ts) requires PUBLIC_BASE_URL.
   const candidates = [url];
   if (PUBLIC_BASE_URL) {
     const { pathname, search } = new URL(url);
