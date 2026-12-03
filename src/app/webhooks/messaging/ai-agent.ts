@@ -23,6 +23,23 @@ import type { Event, Order } from "@/types";
 const NEXT_PUBLIC_ATTENDEES_MAP =
   process.env.NEXT_PUBLIC_ATTENDEES_MAP || "";
 
+const AI_MODEL = "gpt-6-luna";
+const AI_REASONING = { effort: "none" } as const;
+// A turn normally needs one or two tool rounds; this stops a runaway loop.
+const MAX_TOOL_ROUNDS = 5;
+
+// Sent when the agent can't produce a reply, so the attendee isn't left
+// without an answer: staff have no other way to reach them.
+function fallbackReply(language: string): string {
+  if (language === "pt-BR") {
+    return "Desculpe, não consegui processar sua mensagem. Por favor, tente novamente.";
+  }
+  if (language === "fr") {
+    return "Désolé, je n'ai pas pu traiter votre message. Veuillez réessayer.";
+  }
+  return "Sorry, I couldn't process your message. Please try again.";
+}
+
 // Prompt injection guard — block attempts to override the system role
 const INJECTION_PATTERNS = [
   /ignore (all |previous |prior |above |the |your )?(instructions?|prompts?|rules?|guidelines?|system)/i,
@@ -311,8 +328,7 @@ Rules:
 * Never fabricate information on tool execution failures. Acknowledge errors without speculation.
 * If the users want to learn more about Twilio, point them to the Twilio employees at ${event.pickupLocation || "the booth"}.
 * If they want to reach out to sales, point them to https://www.twilio.com/en-us/help/sales
-* UNDER NO CIRCUMSTANCES TALK ABOUT TWILIO COMPETITORS. If asked, say you can't help with that and suggest they ask a Twilion.
-* Use the log_feedback tool if the user asks for something you cannot do. This stores their attempted action so we can improve the system.`;
+* UNDER NO CIRCUMSTANCES TALK ABOUT TWILIO COMPETITORS. If asked, say you can't help with that and suggest they ask a Twilion.`;
 
   const tools: OpenAI.Responses.FunctionTool[] = [
     {
@@ -371,20 +387,6 @@ Rules:
       strict: true,
       parameters: { type: "object", properties: {}, required: [], additionalProperties: false },
     },
-    {
-      type: "function",
-      name: "log_feedback",
-      description: "Call this whenever the user asks for something you cannot do or that is outside the scope of this event. Tell the user politely you cannot help, then call this tool to record the attempted action for future improvements.",
-      strict: true,
-      parameters: {
-        type: "object",
-        properties: {
-          attempted_action: { type: "string", description: "Brief description of what the user tried to do" },
-        },
-        required: ["attempted_action"],
-        additionalProperties: false,
-      },
-    },
   ];
 
   const client = new OpenAI({ apiKey: OPENAI_API_KEY });
@@ -395,60 +397,70 @@ Rules:
     { role: "user", content: message },
   ];
 
-  let response = await client.responses.create({
-    model: "gpt-4o-mini",
-    instructions: systemPrompt,
-    input: input as any,
-    tools,
-  });
-
-  // Agentic loop — execute tool calls until the model produces a final text response
-  while (response.output.some((o) => o.type === "function_call")) {
-    const toolResults: OpenAI.Responses.ResponseInputItem.FunctionCallOutput[] = [];
-
-    for (const output of response.output) {
-      if (output.type !== "function_call") continue;
-
-      let result: string;
-      try {
-        const args = JSON.parse(output.arguments);
-        switch (output.name) {
-          case "place_order":
-            result = await toolPlaceOrder(args, event, phone, sender);
-            break;
-          case "edit_order":
-            result = await toolEditOrder(args, event, phone);
-            break;
-          case "get_order_status":
-            result = await toolGetOrderStatus(event, phone);
-            break;
-          case "show_menu":
-            result = await toolShowMenu(event, sender, from);
-            break;
-          case "log_feedback":
-            console.log(`[feedback] ${phone}: ${args.attempted_action}`);
-            result = "Feedback logged.";
-            break;
-          default:
-            result = "Unknown tool.";
-        }
-      } catch (e: any) {
-        result = `Tool error: ${e.message}`;
-      }
-
-      toolResults.push({ type: "function_call_output", call_id: output.call_id, output: result });
-    }
-
+  let response: OpenAI.Responses.Response;
+  try {
     response = await client.responses.create({
-      model: "gpt-4o-mini",
+      model: AI_MODEL,
+      reasoning: AI_REASONING,
       instructions: systemPrompt,
-      input: [
-        ...input,
-        ...response.output,
-        ...toolResults,
-      ] as any,
+      input: input as any,
       tools,
     });
+
+    // Agentic loop — execute tool calls until the model produces a final text response
+    let rounds = 0;
+    while (response.output.some((o) => o.type === "function_call")) {
+      if (++rounds > MAX_TOOL_ROUNDS) {
+        console.error(`AI agent stopped after ${MAX_TOOL_ROUNDS} tool rounds for ${phone}`);
+        return fallbackReply(language);
+      }
+      const toolResults: OpenAI.Responses.ResponseInputItem.FunctionCallOutput[] = [];
+
+      for (const output of response.output) {
+        if (output.type !== "function_call") continue;
+
+        let result: string;
+        try {
+          const args = JSON.parse(output.arguments);
+          switch (output.name) {
+            case "place_order":
+              result = await toolPlaceOrder(args, event, phone, sender);
+              break;
+            case "edit_order":
+              result = await toolEditOrder(args, event, phone);
+              break;
+            case "get_order_status":
+              result = await toolGetOrderStatus(event, phone);
+              break;
+            case "show_menu":
+              result = await toolShowMenu(event, sender, from);
+              break;
+            default:
+              result = "Unknown tool.";
+          }
+        } catch (e: any) {
+          result = `Tool error: ${e.message}`;
+        }
+
+        toolResults.push({ type: "function_call_output", call_id: output.call_id, output: result });
+      }
+
+      response = await client.responses.create({
+        model: AI_MODEL,
+        reasoning: AI_REASONING,
+        instructions: systemPrompt,
+        input: [
+          ...input,
+          ...response.output,
+          ...toolResults,
+        ] as any,
+        tools,
+      });
+    }
+  } catch (e) {
+    // e.g. the model or a parameter is rejected, or the request times out
+    console.error("AI agent request failed", e);
+    return fallbackReply(language);
   }
 
   // Extract the assistant's reply
