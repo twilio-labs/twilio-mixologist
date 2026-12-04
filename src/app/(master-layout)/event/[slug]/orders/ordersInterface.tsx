@@ -5,7 +5,7 @@ import { useSyncList, useSyncMap } from "@/provider/syncProvider";
 
 import type { Event } from "@/types";
 import { EventState } from "@/lib/utils";
-import { useToast } from "@/components/ui/use-toast";
+import { putEventUpdate, type EventUpdate } from "./updateEvent";
 import HeaderControls from "./headerControls";
 import OrdersList from "./ordersList";
 
@@ -42,7 +42,6 @@ export default function OrdersInterface({
   ) {
     throw new Error("No config doc specified");
   }
-  const { toast } = useToast();
   const [muted, setMuted] = useState(true);
   const prevOrderCount = useRef<number | null>(null);
   const audioCtx = useRef<AudioContext | null>(null);
@@ -54,26 +53,8 @@ export default function OrdersInterface({
     return audioCtx.current;
   }
 
-  async function fetchUpdateEvent(newState: {
-    cancelledCount?: number;
-    state?: EventState;
-    deliveredCount?: number;
-  }) {
-    try {
-      await fetch(`/api/event/${slug}`, {
-        method: "PUT",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(newState),
-      });
-    } catch (e: any) {
-      console.error(e);
-      toast({
-        title: "Could not update event",
-        description: e?.message,
-      });
-    }
+  function fetchUpdateEvent(update: EventUpdate) {
+    return putEventUpdate(slug, update);
   }
 
   const [eventsMap, _, mapInitialized] = useSyncMap(

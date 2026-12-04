@@ -25,7 +25,7 @@ export default function HeaderControls({
   updateEvent,
 }: {
   event: Event;
-  updateEvent: (data: any) => void;
+  updateEvent: (data: any) => Promise<void>;
 }) {
   const { toast } = useToast();
 
@@ -88,14 +88,20 @@ export default function HeaderControls({
               : "bg-emerald-50 border border-emerald-300 text-emerald-700 hover:bg-emerald-100"
         }`}
         onClick={async () => {
+          const pausing = event?.state === EventState.OPEN;
           setIsUpdatingEvent(true);
           try {
-            await updateEvent({
-              state: event?.state === EventState.OPEN ? EventState.CLOSED : EventState.OPEN,
-            });
+            await updateEvent({ state: pausing ? EventState.CLOSED : EventState.OPEN });
             toast({
-              title: event?.state === EventState.OPEN ? "Orders Paused" : "Orders Resumed",
-              description: `Attendees can ${event?.state === EventState.OPEN ? "no longer" : "now"} place new orders`,
+              title: pausing ? "Orders Paused" : "Orders Resumed",
+              description: `Attendees can ${pausing ? "no longer" : "now"} place new orders`,
+            });
+          } catch (e) {
+            console.error("Updating the event state failed", e);
+            toast({
+              variant: "destructive",
+              title: pausing ? "Couldn't pause orders" : "Couldn't resume orders",
+              description: "Nothing changed. Try again.",
             });
           } finally {
             setIsUpdatingEvent(false);

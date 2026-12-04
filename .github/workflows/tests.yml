@@ -2,8 +2,17 @@ name: Tests
 on:
   push:
     branches: [main]
+  # Every PR, including stacked PRs whose base isn't main.
   pull_request:
-    branches: [main]
+  # Manual runs, e.g. after retargeting a PR (which doesn't start a run).
+  workflow_dispatch:
+# All runs share one Twilio Sync service, and two e2e suites at once hit
+# Sync's rate limit. Run them one at a time; queue: max keeps every waiting
+# run instead of cancelling all but the newest.
+concurrency:
+  group: e2e-shared-sync
+  cancel-in-progress: false
+  queue: max
 jobs:
   test:
     timeout-minutes: 60
