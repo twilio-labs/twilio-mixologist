@@ -4,8 +4,33 @@ import { headers } from "next/headers";
 import { getSyncService } from "@/lib/twilio";
 import { Privilege, getAuthenticatedRole } from "@/proxy";
 import { getEvent } from "@/app/webhooks/mixologist-helper";
+import {
+  isAuthorized,
+  isExposed,
+  json,
+  status,
+  toPublicEvent,
+} from "@/lib/eventApi";
 
 const NEXT_PUBLIC_EVENTS_MAP = process.env.NEXT_PUBLIC_EVENTS_MAP || "";
+
+// Read API for other apps. Basic auth (admin or mixologist), see README.
+export async function GET(
+  request: Request,
+  props: { params: Promise<{ slug: string }> },
+) {
+  if (!isAuthorized(request)) return status(401, "Unauthorized");
+  const { slug } = await props.params;
+  try {
+    // getEvent already hides ENDED events
+    const event = await getEvent(slug);
+    if (!isExposed(event)) return status(404, "Not found");
+    return json(toPublicEvent(event));
+  } catch (e) {
+    console.error(e);
+    return status(500, "Failed to load event");
+  }
+}
 
 export async function DELETE(request: Request) {
   const headersList = await headers();

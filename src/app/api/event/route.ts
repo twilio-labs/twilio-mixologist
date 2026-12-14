@@ -3,9 +3,48 @@ import { headers } from "next/headers";
 import {
   createSyncMapItemIfNotExists,
   createSyncListIfNotExists,
+  findSyncMapItems,
 } from "@/lib/twilio";
+import {
+  EXPOSED_STATES,
+  isAuthorized,
+  isExposed,
+  json,
+  status,
+  toPublicEvent,
+} from "@/lib/eventApi";
+import type { Event } from "@/types";
 import { Privilege, getAuthenticatedRole } from "@/proxy";
 import { revalidatePath } from "next/cache";
+
+// Read API for other apps. Basic auth (admin or mixologist), see README.
+export async function GET(request: Request) {
+  if (!isAuthorized(request)) return status(401, "Unauthorized");
+
+  const params = new URL(request.url).searchParams;
+  const state = params.get("state");
+  const unknownParam = [...params.keys()].some((k) => k !== "state");
+  if (unknownParam || (state !== null && !EXPOSED_STATES.includes(state))) {
+    return status(400, "Only ?state=OPEN|CLOSED is supported");
+  }
+  if (!process.env.NEXT_PUBLIC_EVENTS_MAP) {
+    return status(500, "No config doc specified");
+  }
+
+  try {
+    const items = await findSyncMapItems(process.env.NEXT_PUBLIC_EVENTS_MAP);
+    const events = items
+      .map((i) => i.data as unknown as Event)
+      .filter(isExposed)
+      .filter((e) => !state || e.state === state)
+      .map(toPublicEvent)
+      .sort((a, b) => a.title.localeCompare(b.title));
+    return json({ events });
+  } catch (e) {
+    console.error(e);
+    return status(500, "Failed to load events");
+  }
+}
 
 export async function POST(request: Request) {
   const [headersList, event] = await Promise.all([headers(), request.json()]);

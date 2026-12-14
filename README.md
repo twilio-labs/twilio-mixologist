@@ -135,6 +135,36 @@ pnpm test # run unit tests
 pnpm test:e2e # run e2e tests
 ```
 
+## Read API
+
+Other apps can read event, menu and modifier data. Both routes require HTTP Basic auth (`Authorization: Basic base64("user:password")`) with the `MIXOLOGIST_LOGIN` or `ADMIN_LOGIN` credentials. Anything else gets `401`. Cookies are not accepted.
+
+| Route | Returns |
+|---|---|
+| `GET /api/event` | `{ "events": Event[] }`, sorted by `title`. Optional `?state=OPEN` or `?state=CLOSED`; any other value or parameter gives `400`. |
+| `GET /api/event/{slug}` | a bare `Event`; `404` if unknown or hidden |
+
+Only `OPEN` and `CLOSED` (paused) events in the modes listed in `EXPOSED_MODES` ([src/lib/eventApi.ts](src/lib/eventApi.ts)) are returned. Responses use `Cache-Control: no-store`.
+
+```json
+{
+  "events": [
+    {
+      "slug": "signal-london",
+      "title": "SIGNAL London",
+      "state": "OPEN",
+      "mode": "cocktail",
+      "items": [
+        { "title": "Irish Lovers", "shortTitle": "Irish", "description": "Espresso, brown sugar, Jameson Irish Whiskey" }
+      ],
+      "modifiers": ["Oat milk", "Extra shot"]
+    }
+  ]
+}
+```
+
+`title` is the event name. `items[].title` is the value `POST /api/order` expects as `order.item`, and `modifiers` are valid `order.modifiers`. Sender phone numbers and `originalTitle` are never returned.
+
 ## Optional Setup
 
 ### Tips for production
