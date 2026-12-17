@@ -361,10 +361,10 @@ export async function POST(request: Request) {
   }
 
   // Returning attendees who re-tap the "Send this message to order a ..." QR/CTA
-  // link send that literal phrase into the conversation. gpt-4o-mini reads the
+  // link send that literal phrase into the conversation. A model can read the
   // "send this message" opening as a meta-instruction ("send this elsewhere")
-  // rather than an order intent, then refuses via log_feedback. Short-circuit
-  // deterministically: replay the ready-to-order sequence and skip the LLM.
+  // rather than an order intent, and refuse. Short-circuit deterministically:
+  // replay the ready-to-order sequence and skip the LLM.
   if (isReorderCta(incomingMessageBody)) {
     await sendReadyToOrderSequence(sender, event, from);
     return new Response(emptyTwiml(), { status: 200, headers: { "Content-Type": "text/xml" } });
